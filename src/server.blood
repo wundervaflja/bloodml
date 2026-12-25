@@ -1,0 +1,175 @@
+namespace bloodml;
+
+priv const MODEL: str = "microgpt"
+priv const JSON: str = "application/json"
+
+priv enum ServerError { Listen, SignalWatcher }
+
+priv struct CompletionInput { model: str, prompt: str, max_tokens: u64 }
+
+@derive(std.Json)
+priv struct CompletionChoice { text: str, index: u64, finish_reason: str }
+
+@derive(std.Json)
+priv struct TokenUsage { prompt_tokens: u64, completion_tokens: u64, total_tokens: u64 }
+
+@derive(std.Json)
+priv struct CompletionReply { object: str, model: str, choices: Vec<CompletionChoice>, usage: TokenUsage }
+
+priv fn parse_completion(body: [u8]) -> Option<CompletionInput> {
+    let doc = try {
+        std.json.Doc.parse_bytes_with(body, std.json.ParseOptions { max_depth: 4, surrogates: .Reject })?
+    } catch { _ => return .None }
+    let root = doc.root()
+    if !root.is_object() || root.len() != 3 { return .None }
+    let model = root.get("model")?.as_str()?
+    let prompt = root.get("prompt")?.as_str()?
+    let max_tokens = root.get("max_tokens")?.as_u64()?
+    .Some(CompletionInput { model, prompt, max_tokens })
+}
+
+priv fn has_json_content_type(req: http.Request) -> bool {
+    let name = "Content-Type"
+    let rx = req.rx.view_of()
+    let headers = req.head().headers
+    let value = try { http.header_in(rx, headers, name)? } catch { _ => return false }
+    let after_value = value.off + value.len
+    let rest = std.bytes.Span { off: after_value, len: headers.off + headers.len - after_value }
+    let content_type = http.text(rx, value.off.to_u64(), after_value.to_u64()) ?? ""
+    if !std.text.eq_ignore_ascii_case(content_type, JSON) { return false }
+    try { http.header_in(rx, rest, name)?; false } catch { _ => true }
+}
+
+priv fn completion_response(model: MicroGpt, req: http.Request) -> http.Response needs { Metal } {
+    if !has_json_content_type(req) {
+        return http.Response.error_json(415, "unsupported_media_type", "Send one Content-Type field with application/json")
+    }
+    let .Some(input) = parse_completion(req.body_bytes()) else {
+        return http.Response.error_json(400, "invalid_request", "Send only model and prompt strings and an unsigned integer max_tokens")
+    }
+    if input.model != MODEL {
+        return http.Response.error_json(400, "invalid_model", "Use model microgpt")
+    }
+    let result = try {
+        model.complete(input.prompt, input.max_tokens)?
+    } catch {
+        MicroGptError.InvalidPrefix => return http.Response.error_json(400, "invalid_prompt", "Use only lowercase ASCII letters in prompt"),
+        MicroGptError.InvalidLength => return http.Response.error_json(400, "invalid_length", "Use at most 15 prompt tokens and max_tokens from 0 through 16 minus the prompt length"),
+        _ => return http.Response.error_json(500, "inference_failed", "Metal inference failed"),
+    }
+    let finish_reason = match result.stop { .Boundary => "stop", .Length => "length" }
+    let prompt_tokens = input.prompt.len()
+    let completion_tokens = result.token_count
+    http.Response.json(200, CompletionReply {
+        object: "text_completion",
+        model: MODEL,
+        choices: [CompletionChoice { text: result.suffix, index: 0, finish_reason }],
+        usage: TokenUsage { prompt_tokens, completion_tokens, total_tokens: prompt_tokens + completion_tokens },
+    })
+}
+
+priv layer MicroGptApp(bytes: [u8]): http.App needs { Metal } fails { CheckpointError, MetalError } {
+    let model: MicroGpt = MicroGpt.load(bytes)?
+    defer MicroGpt.close(move model)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/v1/models", 0)?
+        b.add(.Post, "/v1/completions", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.query().len > 0 {
+            return http.Response.error_json(400, "invalid_query", "Query parameters are not supported")
+        }
+        match req.route_id {
+            0 => http.Response.ok("{\"object\":\"list\",\"data\":[{\"id\":\"$MODEL\",\"object\":\"model\"}]}").with_content_type(JSON),
+            1 => completion_response(model, req),
+            _ => http.Response.error_json(404, "not_found", "Unknown endpoint"),
+        }
+    }
+}
+
+priv fn serve(bytes: [u8], port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, Metal }
+    fails { std.sys.IoError, ServerError, CheckpointError, http.RouteConflict, MetalError } {
+    let options = http.ServeOptions {
+        config: http.Config {
+            max_body: 4096,
+            max_chunked_wire: 8192,
+            idle_ms: 5000,
+            read_progress_ms: 2000,
+            write_ms: 5000,
+            linger_ms: 250,
+            linger_max_bytes: 8192,
+            max_requests: 1,
+        },
+        max_conns: 16,
+        drain_ms: 5000,
+    }
+    provide { MicroGptApp(bytes) } {
+        let signals = try { std.sys.Signals.open([.Int, .Term])? } catch { _ => fail ServerError.SignalWatcher }
+        defer { std.sys.Signals.close(move signals) ?? () }
+        let listener = try { http.listen_on(http.LOOPBACK, port)? } catch { _ => fail ServerError.Listen }
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.eprintln("Listening on 127.0.0.1:$port")
+        http.serve_on_signals(listener, signals, options, { _ => .Continue })?
+    }
+}
+
+priv fn metal_startup_failed(stage: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Could not initialize Metal inference: $stage")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Metal } {
+        let args = std.os.args()
+        let port: u16 = if args.len() == 2 { std.num.parse_u16(args[1]) ?? 0 } else { 0 }
+        if port == 0 {
+            std.sys.Stdio.eprintln("Usage: microgpt-server CHECKPOINT PORT (1-65535)")
+            return 2
+        }
+        let path = args[0]
+        let bytes = try {
+            std.sys.Fs.read_regular_bounded(path, HEADER_BYTES + WEIGHT_BYTES)?
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("Could not read checkpoint: $path")
+                return 1
+            },
+        }
+        try { serve(bytes.view_of(), port)?; 0 } catch {
+            CheckpointError.InvalidSize | CheckpointError.InvalidHeader | CheckpointError.NonFiniteWeight => {
+                std.sys.Stdio.eprintln("Invalid microGPT checkpoint: $path")
+                1
+            },
+            ServerError.SignalWatcher => {
+                std.sys.Stdio.eprintln("Could not watch for SIGINT and SIGTERM")
+                1
+            },
+            ServerError.Listen => {
+                std.sys.Stdio.eprintln("Could not listen on 127.0.0.1:$port")
+                1
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("HTTP server failed on 127.0.0.1:$port")
+                1
+            },
+            MetalError.NoPool => metal_startup_failed("autorelease pool"),
+            MetalError.NoDevice => metal_startup_failed("default device"),
+            MetalError.UnsupportedDevice => metal_startup_failed("Apple GPU family support"),
+            MetalError.BufferTooLarge => metal_startup_failed("checkpoint exceeds device buffer limit"),
+            MetalError.Queue => metal_startup_failed("command queue"),
+            MetalError.ShaderSource => metal_startup_failed("shader source"),
+            MetalError.ShaderCompile => metal_startup_failed("shader compilation"),
+            MetalError.ShaderFunction => metal_startup_failed("shader function"),
+            MetalError.Pipeline => metal_startup_failed("compute pipeline"),
+            MetalError.WeightBuffer => metal_startup_failed("checkpoint weight buffer"),
+            _ => {
+                std.sys.Stdio.eprintln("Could not register HTTP routes")
+                1
+            },
+        }
+    }
+}

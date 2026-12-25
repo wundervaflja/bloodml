@@ -1,0 +1,20 @@
+namespace bloodml;
+
+test "Metal FP32 vector addition matches all 257 CPU results" {
+    let left: Vec<f32> = []
+    let right: Vec<f32> = []
+    let output: Vec<f32> = []
+    for i in 0u64..257 {
+        let x = i.to_f32()
+        left.push(x * 0.5 - 80.0)
+        right.push(x * 0.25 - 13.0)
+        output.push(999.0)
+    }
+
+    provide { Metal } { add_fp32(left, right, mut output)? }
+
+    assert output.len() == 257
+    for i in 0u64..257 {
+        assert output[i] == left[i] + right[i]
+    }
+}

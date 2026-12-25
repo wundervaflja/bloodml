@@ -1,0 +1,194 @@
+namespace bloodml;
+
+priv struct CpuReference { prefix: str, limit: u64, suffix: str, stop: StopReason }
+priv struct CpuLogits { prefix: str, bits: [u32; 27] }
+
+test "Metal microGPT matches all upstream CPU logits at context lengths 1, 8, and 16" {
+    provide { std.sys.Host, Metal } {
+        let bytes = std.sys.Fs.read("models/microgpt-fp32.bin")?
+        let model = MicroGpt.load(bytes)?
+        defer MicroGpt.close(move model)
+        let pool = require_object(Metal.pool(Metal.pool_class()), .NoPool)?
+        defer Metal.drain(pool)
+        let pipeline = microgpt_pipeline(model.device, c"microgpt_logits")?
+        defer Metal.release(pipeline)
+        let references = cpu_logit_references()
+        for i in 0..references.len() {
+            let case: view CpuLogits = references[i]
+            let tokens = encode_prefix(case.prefix, 0)?
+            let logits: [f32; 27] = [0.0; 27]
+            run_microgpt(model, pipeline, tokens, mut logits)?
+            for id in 0..case.bits.len() {
+                let expected = std.f32.from_bits(case.bits[id])
+                let actual = logits[id]
+                let delta = (actual - expected).abs()
+                if !std.f32.is_finite(expected) || !std.f32.is_finite(actual) || delta > 0.0001 {
+                    let context = case.prefix.len() + 1
+                    std.sys.Stdio.eprintln("Context $context token $id: expected $expected, got $actual (absolute error $delta)")
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+test "Metal microGPT greedy suffix and stop match upstream CPU references" {
+    provide { std.sys.Host, Metal } {
+        let bytes = std.sys.Fs.read("models/microgpt-fp32.bin")?
+        let model = MicroGpt.load(bytes)?
+        defer MicroGpt.close(move model)
+        let references = cpu_references()
+        for i in 0..references.len() {
+            let case: view CpuReference = references[i]
+            let result = model.complete(case.prefix, case.limit)?
+            assert result.suffix == case.suffix
+            assert result.token_count == case.suffix.len()
+            assert result.stop == case.stop
+        }
+    }
+}
+
+test "Metal microGPT completes different prompts in the same context" {
+    provide { std.sys.Host, Metal } {
+        let bytes = std.sys.Fs.read("models/microgpt-fp32.bin")?
+        let model = MicroGpt.load(bytes)?
+        defer MicroGpt.close(move model)
+        let first = model.complete("mar", 13)?
+        assert first.suffix == "ian" && first.token_count == 3 && first.stop == .Boundary
+        let second = model.complete("ali", 1)?
+        assert second.suffix == "a" && second.token_count == 1 && second.stop == .Length
+    }
+}
+
+test "Metal microGPT distinguishes immediate boundary from zero budget" {
+    provide { std.sys.Host, Metal } {
+        let bytes = std.sys.Fs.read("models/microgpt-fp32.bin")?
+        let model = MicroGpt.load(bytes)?
+        defer MicroGpt.close(move model)
+        let boundary = model.complete("alexand", 1)?
+        assert boundary.suffix == "" && boundary.token_count == 0 && boundary.stop == .Boundary
+        let zero = model.complete("alexand", 0)?
+        assert zero.suffix == "" && zero.token_count == 0 && zero.stop == .Length
+    }
+}
+
+priv fn zero_checkpoint() -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    let header = b"MGPTFP01"
+    for i in 0..HEADER_BYTES { bytes.push_byte(header[i]) }
+    for _ in 0..WEIGHT_BYTES { bytes.push_byte(0) }
+    bytes
+}
+
+test "Metal microGPT preserves token ordering when the RMS sum overflows" {
+    provide { Metal } {
+        let bytes = zero_checkpoint()
+        let width: u64 = 16
+        let bos = BOUNDARY * width
+        let logit_b = (VOCAB + MICROGPT_CONTEXT + 1) * width
+        bytes.put_u32_le(HEADER_BYTES + bos * 4, 0x5f800000)
+        bytes.put_u32_le(HEADER_BYTES + logit_b * 4, 0x3f800000)
+        let model = MicroGpt.load(bytes)?
+        defer MicroGpt.close(move model)
+        let result = model.complete("", 1)?
+        assert result.suffix == "b"
+    }
+}
+
+test "Metal microGPT breaks ties and writes the final token at the context cap" {
+    provide { Metal } {
+        let bytes = zero_checkpoint()
+        let width: u64 = 16
+        let last_position = (VOCAB + MICROGPT_CONTEXT - 1) * width
+        let logit_b = (VOCAB + MICROGPT_CONTEXT + 1) * width
+        bytes.put_u32_le(HEADER_BYTES + last_position * 4, 0x3f800000)
+        bytes.put_u32_le(HEADER_BYTES + logit_b * 4, 0x3f800000)
+        let model = MicroGpt.load(bytes)?
+        defer MicroGpt.close(move model)
+        let capped = model.complete("", 16)?
+        assert capped.suffix == "aaaaaaaaaaaaaaab"
+        assert capped.token_count == 16 && capped.stop == .Length
+    }
+}
+
+test "Metal microGPT rejects a losing nonfinite attention score" {
+    provide { Metal } {
+        let bytes = zero_checkpoint()
+        let width: u64 = 16
+        let bos = BOUNDARY * width
+        let query = (VOCAB + MICROGPT_CONTEXT + VOCAB) * width
+        let key = query + width * width
+        bytes.put_u32_le(HEADER_BYTES + bos * 4, 0x3f800000)
+        bytes.put_u32_le(HEADER_BYTES + 4, 0x3f800000)
+        bytes.put_u32_le(HEADER_BYTES + (query + 1) * 4, 0x5f800000)
+        bytes.put_u32_le(HEADER_BYTES + key * 4, 0xdf800000)
+        let model = MicroGpt.load(bytes)?
+        defer MicroGpt.close(move model)
+        let nonfinite = try {
+            let _ = model.complete("a", 1)?
+            false
+        } catch {
+            MicroGptError.NonFiniteAttentionScore => true,
+            _ => false,
+        }
+        assert nonfinite
+    }
+}
+
+test "Metal microGPT rejects a losing nonfinite logit after a valid step" {
+    provide { Metal } {
+        let bytes = zero_checkpoint()
+        let width: u64 = 16
+        let position_one = (VOCAB + 1) * width
+        let logit_row = (VOCAB + MICROGPT_CONTEXT + BOUNDARY) * width
+        for i in 0..2 {
+            bytes.put_u32_le(HEADER_BYTES + (position_one + i) * 4, 0x3f800000)
+            bytes.put_u32_le(HEADER_BYTES + (logit_row + i) * 4, 0xff7fffff)
+        }
+        let model = MicroGpt.load(bytes)?
+        defer MicroGpt.close(move model)
+        let first = model.complete("", 1)?
+        assert first.suffix == "a" && first.token_count == 1 && first.stop == .Length
+        let nonfinite = try {
+            let _ = model.complete("", 2)?
+            false
+        } catch {
+            MicroGptError.NonFiniteLogit => true,
+            _ => false,
+        }
+        assert nonfinite
+    }
+}
+
+test "microGPT rejects invalid Metal token codes" {
+    let codes: [f32; 5] = [3.5, -1.0, 29.0, std.f32.from_bits(0x7fc00000), std.f32.from_bits(0x7f800000)]
+    for i in 0..codes.len() {
+        let result: [f32; 2] = [0.0, codes[i]]
+        let invalid = try {
+            let _ = decode_completion(result, 2)?
+            false
+        } catch {
+            MetalError.InvalidResult => true,
+            _ => false,
+        }
+        assert invalid
+    }
+}
+
+test "microGPT rejects malformed checkpoints" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("models/microgpt-fp32.bin")?
+        let truncated = try checkpoint_weights(bytes.view_of()[..bytes.len() - 1])
+        assert truncated.is_err()
+
+        let first = bytes[0]
+        bytes[0] = 0
+        let invalid_header = try checkpoint_weights(bytes)
+        assert invalid_header.is_err()
+
+        bytes[0] = first
+        bytes.put_u32_le(8, 0x7f800000)
+        let non_finite = try checkpoint_weights(bytes)
+        assert non_finite.is_err()
+    }
+}

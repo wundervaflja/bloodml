@@ -1,0 +1,91 @@
+namespace microgpt
+
+priv fn forward_prefix(mut t: Trainer, tok: Tokenizer, prefix: str) {
+    t.forward(tok.bos(), 0)
+    for i in 0..prefix.len() { t.forward(tok.id(prefix.byte(i)), i + 1) }
+}
+
+priv fn reference(mut t: Trainer, tok: Tokenizer, prefix: str, limit: u64) -> (str, str) {
+    forward_prefix(mut t, tok, prefix)
+    let pos = prefix.len()
+    let suffix = std.bytes.Bytes.new()
+    for i in 0..limit {
+        let base = pos * tok.vocab_size()
+        let id: u64 = 0
+        for j in 1..tok.vocab_size() {
+            if t.logits[base + j] > t.logits[base + id] { id = j }
+        }
+        if id == tok.bos() { return (std.text.from_utf8_lossy(suffix), "Boundary") }
+        suffix.push_byte(tok.char(id))
+        if i + 1 < limit {
+            pos += 1
+            t.forward(id, pos)
+        }
+    }
+    (std.text.from_utf8_lossy(suffix), "Length")
+}
+
+priv fn write_reference(mut t: Trainer, tok: Tokenizer, prefix: str, limit: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (suffix, stop) = reference(mut t, tok, prefix, limit)
+    let line = "        CpuReference { prefix: \"$prefix\", limit: $limit, suffix: \"$suffix\", stop: .$stop },\n"
+    std.sys.Stdio.write_out(line)?
+}
+
+priv fn write_logits(mut t: Trainer, tok: Tokenizer, prefix: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    forward_prefix(mut t, tok, prefix)
+    let base = prefix.len() * tok.vocab_size()
+    std.sys.Stdio.write_out("        CpuLogits { prefix: \"$prefix\", bits: [\n")?
+    for row in 0..3u64 {
+        std.sys.Stdio.write_out("           ")?
+        for col in 0..9u64 {
+            let bits = std.f32.to_bits(t.logits[base + row * 9 + col])
+            std.sys.Stdio.write_out(" $bits,")?
+        }
+        std.sys.Stdio.write_out("\n")?
+    }
+    std.sys.Stdio.write_out("        ] },\n")?
+}
+
+priv fn export() -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let corpus = Corpus.parse(std.sys.Fs.read("data/names.txt")?)
+    let rng = Rng.new(42)
+    rng.shuffle(mut corpus.docs)
+    let tok = Tokenizer.from_text(corpus)
+    assert tok.vocab_size() == 27 && tok.bos() == 26
+    for i in 0..26u64 { assert tok.char(i) == 'a' + i.to_u8() }
+    let t = Trainer.new(tok.vocab_size(), mut rng)
+    let steps: u64 = 20000
+    let tokens: Vec<u64> = []
+    for step in 0..steps {
+        let d = corpus.docs[step % corpus.docs.len()]
+        tok.encode(corpus.text.view_of()[d.from..d.to], mut tokens)
+        let _ = t.step(tokens, step, steps)
+    }
+
+    assert t.weights.len() == 4192
+    let checkpoint = std.bytes.Bytes.with_capacity(8 + 4192 * 4)
+    checkpoint.push_bytes(b"MGPTFP01")
+    for weight in t.weights { checkpoint.push_u32_le(std.f32.to_bits(weight)) }
+    std.sys.Fs.write("microgpt-fp32.bin", std.bytes.Bytes.into_vec(move checkpoint))?
+
+    std.sys.Stdio.write_out("namespace bloodml;\n\npriv fn cpu_references() -> [CpuReference; 5] {\n    [\n")?
+    write_reference(mut t, tok, "", 16)?
+    write_reference(mut t, tok, "m", 15)?
+    write_reference(mut t, tok, "mar", 13)?
+    write_reference(mut t, tok, "ali", 1)?
+    write_reference(mut t, tok, "abcdefghijklmno", 1)?
+    std.sys.Stdio.write_out("    ]\n}\n\npriv fn cpu_logit_references() -> [CpuLogits; 3] {\n    [\n")?
+    write_logits(mut t, tok, "")?
+    write_logits(mut t, tok, "alexand")?
+    write_logits(mut t, tok, "abcdefghijklmno")?
+    std.sys.Stdio.write_out("    ]\n}\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try { export()?; 0 } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("Checkpoint export failed: $path")
+            1
+        },
+    }
+}

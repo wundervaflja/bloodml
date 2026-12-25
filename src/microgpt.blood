@@ -1,0 +1,120 @@
+namespace bloodml;
+
+pub const MICROGPT_CONTEXT: u64 = 16
+priv const VOCAB: u64 = 27
+priv const BOUNDARY: u64 = 26
+priv const WEIGHT_COUNT: u64 = 4192
+priv const WEIGHT_BYTES: u64 = WEIGHT_COUNT * 4
+priv const HEADER_BYTES: u64 = 8
+
+pub linear struct MicroGpt {
+    priv device: Obj
+    priv queue: Obj
+    priv pipeline: Obj
+    priv weights: Obj
+}
+
+pub enum CheckpointError { InvalidSize, InvalidHeader, NonFiniteWeight }
+pub enum MicroGptError { InvalidPrefix, InvalidLength, NonFiniteLogit, NonFiniteAttentionScore }
+
+@derive(Copy, Eq)
+pub enum StopReason { Boundary, Length }
+
+pub struct Completion {
+    suffix: str
+    token_count: u64
+    stop: StopReason
+}
+
+priv fn checkpoint_weights(bytes: [u8]) -> Vec<f32> fails { CheckpointError } {
+    if bytes.len() != HEADER_BYTES + WEIGHT_BYTES { fail .InvalidSize }
+    let header = b"MGPTFP01"
+    for i in 0..HEADER_BYTES {
+        if bytes[i] != header[i] { fail .InvalidHeader }
+    }
+    let weights: Vec<f32> = Vec.with_capacity(WEIGHT_COUNT)
+    for i in 0..WEIGHT_COUNT {
+        let weight = std.f32.from_bits(std.bytes.load_u32_le(bytes, HEADER_BYTES + i * 4))
+        if !std.f32.is_finite(weight) { fail .NonFiniteWeight }
+        weights.push(weight)
+    }
+    weights
+}
+
+pub fn MicroGpt.load(bytes: [u8]) -> MicroGpt needs { Metal } fails { CheckpointError, MetalError } {
+    let cpu_weights = checkpoint_weights(bytes)?
+    let pool = require_object(Metal.pool(Metal.pool_class()), .NoPool)?
+    defer Metal.drain(pool)
+    let device = require_object(Metal.device(), .NoDevice)?
+    errdefer Metal.release(device)
+    if !Metal.supports_family(device, APPLE4) { fail .UnsupportedDevice }
+    if WEIGHT_BYTES > Metal.max_buffer_length(device) { fail .BufferTooLarge }
+
+    let queue = require_object(Metal.queue(device), .Queue)?
+    errdefer Metal.release(queue)
+    let pipeline = microgpt_pipeline(device, c"microgpt_complete")?
+    errdefer Metal.release(pipeline)
+    let weights = require_object(Metal.input_buffer(device, cpu_weights, WEIGHT_BYTES, STORAGE_MODE_SHARED), .WeightBuffer)?
+    MicroGpt { device, queue, pipeline, weights }
+}
+
+pub fn MicroGpt.close(move model: MicroGpt) needs { Metal } {
+    let MicroGpt { device, queue, pipeline, weights } = move model
+    Metal.release(weights)
+    Metal.release(pipeline)
+    Metal.release(queue)
+    Metal.release(device)
+}
+
+priv fn encode_prefix(prefix: str, max_tokens: u64) -> [f32; 18] fails { MicroGptError } {
+    if prefix.len() >= MICROGPT_CONTEXT || max_tokens > MICROGPT_CONTEXT - prefix.len() { fail .InvalidLength }
+    let tokens: [f32; 18] = [0.0; 18]
+    tokens[0] = (prefix.len() + 1).to_f32()
+    tokens[1] = BOUNDARY.to_f32()
+    tokens[MICROGPT_CONTEXT + 1] = max_tokens.to_f32()
+    for i in 0..prefix.len() {
+        let ch = prefix.byte(i)
+        if ch < 'a' || ch > 'z' { fail .InvalidPrefix }
+        tokens[i + 2] = (ch - 'a').to_f32()
+    }
+    tokens
+}
+
+priv fn run_microgpt(model: MicroGpt, pipeline: Obj, tokens: [f32], mut result: [f32]) needs { Metal } fails { MetalError } {
+    let pool = require_object(Metal.pool(Metal.pool_class()), .NoPool)?
+    defer Metal.drain(pool)
+    let input = require_object(Metal.input_buffer(model.device, tokens, tokens.len() * 4, STORAGE_MODE_SHARED), .Buffer)?
+    defer Metal.release(input)
+    let out = require_object(Metal.output_buffer(model.device, result.len() * 4, STORAGE_MODE_SHARED), .Buffer)?
+    defer Metal.release(out)
+    dispatch_fp32(model.queue, pipeline, model.weights, input, out, 1, 1)?
+    read_fp32(out, mut result)?
+}
+
+priv fn decode_completion(result: [f32], max_tokens: u64) -> Completion fails { MicroGptError, MetalError } {
+    let suffix = std.bytes.Bytes.new()
+    let stop = StopReason.Length
+    for i in 0..max_tokens {
+        let code = result[i]
+        if code == VOCAB.to_f32() { fail .NonFiniteLogit }
+        if code == (VOCAB + 1).to_f32() { fail .NonFiniteAttentionScore }
+        if code == BOUNDARY.to_f32() {
+            stop = .Boundary
+            break
+        }
+        if !(code >= 0.0 && code < BOUNDARY.to_f32()) { fail .InvalidResult }
+        let token = code.to_u8()
+        if token.to_f32() != code { fail .InvalidResult }
+        suffix.push_byte('a' + token)
+    }
+    Completion { suffix: std.text.from_utf8_lossy(suffix), token_count: suffix.len(), stop }
+}
+
+pub fn MicroGpt.complete(model: MicroGpt, prefix: str, max_tokens: u64)
+    -> Completion needs { Metal } fails { MicroGptError, MetalError } {
+    let tokens = encode_prefix(prefix, max_tokens)?
+    if max_tokens == 0 { return Completion { suffix: "", token_count: 0, stop: .Length } }
+    let result: [f32; 16] = [0.0; 16]
+    run_microgpt(model, model.pipeline, tokens, mut result)?
+    decode_completion(result, max_tokens)?
+}

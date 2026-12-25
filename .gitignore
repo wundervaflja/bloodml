@@ -1,0 +1,3 @@
+/.blood/
+/models/microgpt-fp32.bin
+/src/microgpt_reference_tests.blood

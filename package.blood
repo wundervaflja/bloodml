@@ -1,0 +1,27 @@
+Package {
+    name: "bloodml"
+    toolchain: "0.0.22"
+    entry: "bloodml.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "MTLCreateSystemDefaultDevice", "memcpy",
+            "NSAutoreleasePool", "new", "drain", "release",
+            "NSString", "stringWithUTF8String:",
+            "supportsFamily:", "maxBufferLength", "newLibraryWithSource:options:error:",
+            "newFunctionWithName:", "newComputePipelineStateWithFunction:error:",
+            "newCommandQueue", "newBufferWithBytes:length:options:", "newBufferWithLength:options:",
+            "commandBuffer", "computeCommandEncoder", "setComputePipelineState:",
+            "setBuffer:offset:atIndex:", "dispatchThreads:threadsPerThreadgroup:",
+            "endEncoding", "commit", "waitUntilCompleted", "status", "contents"
+        ]
+        macos: Link { frameworks: ["Metal", "Foundation"], libs: ["objc"] }
+    }
+}

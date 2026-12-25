@@ -1,0 +1,141 @@
+namespace bloodml;
+
+priv fn microgpt_pipeline(device: Obj, entry: std.ffi.CStr) -> Obj needs { Metal } fails { MetalError } {
+    make_pipeline(device, c"#include <metal_stdlib>
+using namespace metal;
+
+enum {
+    WIDTH = 16, HEADS = 4, HEAD = WIDTH / HEADS, CONTEXT = 16, HIDDEN = 4 * WIDTH, VOCAB = 27,
+    BOUNDARY = VOCAB - 1, NONFINITE_LOGIT = VOCAB, NONFINITE_ATTENTION_SCORE = VOCAB + 1,
+    WPE = VOCAB * WIDTH, LM_HEAD = WPE + CONTEXT * WIDTH,
+    WQ = LM_HEAD + VOCAB * WIDTH, WK = WQ + WIDTH * WIDTH,
+    WV = WK + WIDTH * WIDTH, WO = WV + WIDTH * WIDTH,
+    FC1 = WO + WIDTH * WIDTH, FC2 = FC1 + HIDDEN * WIDTH
+};
+
+static bool finite_fp32(float x) {
+    return (as_type<uint>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+static void rmsnorm(thread float *x) {
+    float squares = 0.0f;
+    for (uint i = 0; i < WIDTH; ++i) squares += x[i] * x[i];
+    float epsilon = 1e-5f;
+    if (!finite_fp32(squares)) {
+        squares = 0.0f;
+        epsilon = 0.0f;
+        for (uint i = 0; i < WIDTH; ++i) {
+            x[i] *= 0x1p-67f;
+            squares += x[i] * x[i];
+        }
+    }
+    float scale = 1.0f / sqrt(squares / float(WIDTH) + epsilon);
+    for (uint i = 0; i < WIDTH; ++i) x[i] *= scale;
+}
+
+static float row_dot(device const float *row, thread const float *x, uint width) {
+    float sum = 0.0f;
+    for (uint i = 0; i < width; ++i) sum += row[i] * x[i];
+    return sum;
+}
+
+static float attention_exp(float x) {
+    return as_type<float>(int(max(x, -80.0f) * 12102203.1615614f) + 1065353216);
+}
+
+static bool forward(device const float *w, thread const uint *tokens, uint count, thread float *logits) {
+    float keys[CONTEXT][WIDTH], values[CONTEXT][WIDTH];
+    float x[WIDTH], norm[WIDTH], query[WIDTH];
+    for (uint p = 0; p < count; ++p) {
+        uint token = tokens[p];
+        for (uint i = 0; i < WIDTH; ++i) x[i] = w[token * WIDTH + i] + w[WPE + p * WIDTH + i];
+        rmsnorm(x);
+        for (uint i = 0; i < WIDTH; ++i) norm[i] = x[i];
+        rmsnorm(norm);
+        for (uint i = 0; i < WIDTH; ++i) {
+            keys[p][i] = row_dot(w + WK + i * WIDTH, norm, WIDTH);
+            values[p][i] = row_dot(w + WV + i * WIDTH, norm, WIDTH);
+        }
+    }
+    for (uint i = 0; i < WIDTH; ++i) query[i] = row_dot(w + WQ + i * WIDTH, norm, WIDTH);
+
+    float attended[WIDTH];
+    for (uint h = 0; h < HEADS; ++h) {
+        uint base = h * HEAD;
+        float scores[CONTEXT];
+        float top = -INFINITY;
+        for (uint p = 0; p < count; ++p) {
+            float score = 0.0f;
+            for (uint j = 0; j < HEAD; ++j) score += query[base + j] * keys[p][base + j];
+            scores[p] = score * 0.5f;
+            if (!finite_fp32(scores[p])) return false;
+            top = max(top, scores[p]);
+        }
+        float total = 0.0f;
+        for (uint p = 0; p < count; ++p) {
+            scores[p] = attention_exp(scores[p] - top);
+            total += scores[p];
+        }
+        for (uint j = 0; j < HEAD; ++j) {
+            float value = 0.0f;
+            for (uint p = 0; p < count; ++p) value += (scores[p] / total) * values[p][base + j];
+            attended[base + j] = value;
+        }
+    }
+
+    for (uint i = 0; i < WIDTH; ++i) {
+        x[i] += row_dot(w + WO + i * WIDTH, attended, WIDTH);
+        norm[i] = x[i];
+    }
+    rmsnorm(norm);
+    float hidden[HIDDEN];
+    for (uint i = 0; i < HIDDEN; ++i) {
+        float positive = max(0.0f, row_dot(w + FC1 + i * WIDTH, norm, WIDTH));
+        hidden[i] = positive * positive;
+    }
+    for (uint i = 0; i < WIDTH; ++i) x[i] += row_dot(w + FC2 + i * HIDDEN, hidden, HIDDEN);
+    for (uint i = 0; i < VOCAB; ++i) logits[i] = row_dot(w + LM_HEAD + i * WIDTH, x, WIDTH);
+    return true;
+}
+
+static uint load_tokens(device const float *input, thread uint *tokens) {
+    uint count = uint(input[0]);
+    for (uint p = 0; p < count; ++p) tokens[p] = uint(input[p + 1]);
+    return count;
+}
+
+static uint greedy(thread const float *logits) {
+    uint best = 0;
+    for (uint id = 0; id < VOCAB; ++id) {
+        if (!finite_fp32(logits[id])) return NONFINITE_LOGIT;
+        if (logits[id] > logits[best]) best = id;
+    }
+    return best;
+}
+
+kernel void microgpt_complete(device const float *w [[buffer(0)]],
+                              device const float *input [[buffer(1)]],
+                              device float *result [[buffer(2)]]) {
+    uint tokens[CONTEXT];
+    uint count = load_tokens(input, tokens);
+    uint limit = uint(input[CONTEXT + 1]);
+    for (uint step = 0; step < limit; ++step) {
+        float logits[VOCAB];
+        uint best = forward(w, tokens, count, logits) ? greedy(logits) : NONFINITE_ATTENTION_SCORE;
+        result[step] = float(best);
+        if (best >= BOUNDARY) break;
+        if (step + 1 < limit) tokens[count++] = best;
+    }
+}
+
+kernel void microgpt_logits(device const float *w [[buffer(0)]],
+                            device const float *input [[buffer(1)]],
+                            device float *out [[buffer(2)]]) {
+    uint tokens[CONTEXT];
+    uint count = load_tokens(input, tokens);
+    float logits[VOCAB];
+    bool valid = forward(w, tokens, count, logits);
+    for (uint id = 0; id < VOCAB; ++id) out[id] = valid ? logits[id] : as_type<float>(0x7fc00000u);
+}
+", entry)?
+}

@@ -1,0 +1,120 @@
+namespace bloodml;
+
+@repr(transparent) @derive(Copy)
+priv struct Obj { priv raw: u64 }
+
+@repr(C) @derive(Copy)
+priv struct MTLSize { width: u64, height: u64, depth: u64 }
+
+priv const APPLE4: i64 = 1004
+priv const STORAGE_MODE_SHARED: u64 = 0
+priv const COMPLETED: u64 = 4
+
+priv extern service Metal {
+    fn device() -> Option<Obj> = "MTLCreateSystemDefaultDevice"
+    @objc_class("NSAutoreleasePool") fn pool_class() -> Obj
+    @objc("new") fn pool(cls: Obj) -> Option<Obj>
+    @objc("drain") fn drain(pool: Obj)
+    @objc("release") fn release(obj: Obj)
+    @objc_class("NSString") fn string_class() -> Obj
+    @objc("stringWithUTF8String:") fn text(cls: Obj, s: std.ffi.CStr) -> Option<Obj>
+    @objc("supportsFamily:") fn supports_family(d: Obj, family: i64) -> bool
+    @objc("maxBufferLength") fn max_buffer_length(d: Obj) -> u64
+    @objc("newLibraryWithSource:options:error:") fn library(d: Obj, source: Obj, options: Option<Obj>, error: Option<std.ffi.MutPtr<Obj>>) -> Option<Obj>
+    @objc("newFunctionWithName:") fn function(library: Obj, name: Obj) -> Option<Obj>
+    @objc("newComputePipelineStateWithFunction:error:") fn pipeline(d: Obj, function: Obj, error: Option<std.ffi.MutPtr<Obj>>) -> Option<Obj>
+    @objc("newCommandQueue") fn queue(d: Obj) -> Option<Obj>
+    @objc("newBufferWithBytes:length:options:") fn input_buffer(d: Obj, @ptr data: [f32], size: u64, options: u64) -> Option<Obj>
+    @objc("newBufferWithLength:options:") fn output_buffer(d: Obj, size: u64, options: u64) -> Option<Obj>
+    @objc("commandBuffer") fn command(q: Obj) -> Option<Obj>
+    @objc("computeCommandEncoder") fn encoder(c: Obj) -> Option<Obj>
+    @objc("setComputePipelineState:") fn set_pipeline(e: Obj, pipeline: Obj)
+    @objc("setBuffer:offset:atIndex:") fn set_buffer(e: Obj, buffer: Obj, offset: u64, index: u64)
+    @objc("dispatchThreads:threadsPerThreadgroup:") fn dispatch(e: Obj, move grid: MTLSize, move group: MTLSize)
+    @objc("endEncoding") fn end(e: Obj)
+    @objc("commit") fn commit(c: Obj)
+    @objc("waitUntilCompleted") fn wait(c: Obj)
+    @objc("status") fn status(c: Obj) -> u64
+    @objc("contents") fn contents(b: Obj) -> Option<std.ffi.Ptr<f32>>
+    fn copy_output(@ptr mut output: [f32], data: std.ffi.Ptr<f32>, size: u64) -> std.ffi.MutPtr<f32> = "memcpy"
+}
+
+pub enum MetalError {
+    InvalidLength, NoPool, NoDevice, UnsupportedDevice, BufferTooLarge, ShaderSource, ShaderCompile,
+    ShaderFunction, Pipeline, Queue, WeightBuffer, Buffer, Command, Encoder, CommandFailed { status: u64 }, NoContents, InvalidResult,
+}
+
+priv fn require_object(obj: Option<Obj>, error: MetalError) -> Obj fails { MetalError } {
+    let .Some(value) = obj else { fail error }
+    value
+}
+
+priv fn make_pipeline(device: Obj, code: std.ffi.CStr, entry: std.ffi.CStr) -> Obj needs { Metal } fails { MetalError } {
+    let strings = Metal.string_class()
+    let source = require_object(Metal.text(strings, code), .ShaderSource)?
+    let library = require_object(Metal.library(device, source, .None, .None), .ShaderCompile)?
+    defer Metal.release(library)
+    let name = require_object(Metal.text(strings, entry), .ShaderFunction)?
+    let function = require_object(Metal.function(library, name), .ShaderFunction)?
+    defer Metal.release(function)
+    require_object(Metal.pipeline(device, function, .None), .Pipeline)?
+}
+
+priv fn dispatch_fp32(queue: Obj, pipeline: Obj, a: Obj, b: Obj, out: Obj, grid: u64, group: u64) needs { Metal } fails { MetalError } {
+    let command = require_object(Metal.command(queue), .Command)?
+    let encoder = require_object(Metal.encoder(command), .Encoder)?
+    Metal.set_pipeline(encoder, pipeline)
+    Metal.set_buffer(encoder, a, 0, 0)
+    Metal.set_buffer(encoder, b, 0, 1)
+    Metal.set_buffer(encoder, out, 0, 2)
+    Metal.dispatch(encoder, move MTLSize { width: grid, height: 1, depth: 1 }, move MTLSize { width: group, height: 1, depth: 1 })
+    Metal.end(encoder)
+    Metal.commit(command)
+    Metal.wait(command)
+    let status = Metal.status(command)
+    if status != COMPLETED { fail .CommandFailed { status } }
+}
+
+priv fn read_fp32(out: Obj, mut output: [f32]) needs { Metal } fails { MetalError } {
+    let .Some(data) = Metal.contents(out) else { fail .NoContents }
+    let bytes = output.len() * 4
+    let _ = Metal.copy_output(mut output, data, bytes)
+}
+
+pub fn add_fp32(left: [f32], right: [f32], mut output: [f32]) -> () needs { Metal } fails { MetalError } {
+    let count = left.len()
+    if count == 0 || count > 4294967295 || right.len() != count || output.len() != count {
+        fail .InvalidLength
+    }
+    let bytes = count * 4
+    let pool = require_object(Metal.pool(Metal.pool_class()), .NoPool)?
+    defer Metal.drain(pool)
+    let device = require_object(Metal.device(), .NoDevice)?
+    defer Metal.release(device)
+    if !Metal.supports_family(device, APPLE4) { fail .UnsupportedDevice }
+    if bytes > Metal.max_buffer_length(device) { fail .BufferTooLarge }
+
+    let pipeline = make_pipeline(device, c"#include <metal_stdlib>
+using namespace metal;
+
+kernel void add_fp32(device const float *left [[buffer(0)]],
+                     device const float *right [[buffer(1)]],
+                     device float *output [[buffer(2)]],
+                     uint id [[thread_position_in_grid]]) {
+    output[id] = left[id] + right[id];
+}
+", c"add_fp32")?
+    defer Metal.release(pipeline)
+    let queue = require_object(Metal.queue(device), .Queue)?
+    defer Metal.release(queue)
+
+    let a = require_object(Metal.input_buffer(device, left, bytes, STORAGE_MODE_SHARED), .Buffer)?
+    defer Metal.release(a)
+    let b = require_object(Metal.input_buffer(device, right, bytes, STORAGE_MODE_SHARED), .Buffer)?
+    defer Metal.release(b)
+    let out = require_object(Metal.output_buffer(device, bytes, STORAGE_MODE_SHARED), .Buffer)?
+    defer Metal.release(out)
+
+    dispatch_fp32(queue, pipeline, a, b, out, count, 32)?
+    read_fp32(out, mut output)?
+}
